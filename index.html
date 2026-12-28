@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head><script>
+(function () {
+  function post(kind, payload) {
+    try {
+      parent.postMessage({ __studioErrorCapture: true, kind: kind, payload: payload }, "*");
+    } catch (e) {}
+  }
+  function text(value) {
+    try {
+      if (value instanceof Error) return String(value);
+      if (typeof value === "string") return value;
+      var json = JSON.stringify(value);
+      return json === undefined ? String(value) : json;
+    } catch (e) {
+      return String(value);
+    }
+  }
+  window.addEventListener("error", function (e) {
+    post("error", { message: String(e.message), source: String(e.filename), line: e.lineno, col: e.colno, stack: e.error && e.error.stack ? String(e.error.stack) : null });
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    var r = e.reason;
+    post("unhandledrejection", { message: r && r.message ? String(r.message) : String(r), stack: r && r.stack ? String(r.stack) : null });
+  });
+  var nativeError = console.error;
+  console.error = function () {
+    try {
+      var args = Array.prototype.slice.call(arguments);
+      var thrown = null;
+      for (var i = 0; i < args.length; i++) {
+        if (args[i] instanceof Error) { thrown = args[i]; break; }
+      }
+      post("console-error", {
+        message: args.map(text).join(" "),
+        stack: thrown && thrown.stack ? String(thrown.stack) : null,
+      });
+    } catch (e) {}
+    return nativeError.apply(console, arguments);
+  };
+
+  var MAX_LOAD_ERRORS = 20;
+  var reportedLoads = {};
+  var reportedLoadCount = 0;
+  function resolve(url) {
+    try { return new URL(String(url), document.baseURI); } catch (e) { return null; }
+  }
+  function previewBase() {
+    var base = resolve(".");
+    return base ? base.href : "";
+  }
+  function displayName(resolved) {
+    var href = resolved.origin + resolved.pathname;
+    var base = previewBase();
+    if (base && href.indexOf(base) === 0) return href.slice(base.length);
+    return resolved.host === location.host ? resolved.pathname : href;
+  }
+  function loadFailed(url, why) {
+    var resolved = resolve(url);
+    if (!resolved || resolved.protocol === "data:" || resolved.protocol === "blob:") return;
+    var name = displayName(resolved);
+    if (reportedLoads[name] || reportedLoadCount >= MAX_LOAD_ERRORS) return;
+    reportedLoads[name] = true;
+    reportedLoadCount++;
+    post("load-error", { message: "Failed to load " + name + " (" + why + ")", stack: null });
+  }
+  function isPreviewFile(url) {
+    var resolved = resolve(url);
+    return !!resolved && resolved.host === location.host;
+  }
+  // The SDK's own server-config GET answers 404 for every game without a
+  // server config, which it reads as "nothing to upload". Any other failure of
+  // it is still reported.
+  function expectedMiss(url, status) {
+    var resolved = resolve(url);
+    return status === 404 && !!resolved && resolved.pathname === "/preview-server-config";
+  }
+  function unreachable(url) {
+    var resolved = resolve(url);
+    var base = previewBase();
+    return resolved && base && resolved.href.indexOf(base) === 0
+      ? "missing from the build"
+      : "outside the game's folder; use a relative path";
+  }
+
+  window.addEventListener("error", function (e) {
+    var el = e.target;
+    if (!el || el === window || !el.tagName) return;
+    var url = el.currentSrc || el.src || el.href;
+    if (typeof url !== "string" || url === "") return;
+    var tag = "<" + String(el.tagName).toLowerCase() + ">";
+    if (!isPreviewFile(url)) return loadFailed(url, tag + " could not load it");
+    var reason = unreachable(url);
+    loadFailed(url, tag + " could not load it: " + (reason === "missing from the build" ? "missing from the build or could not be decoded" : reason));
+  }, true);
+
+  var nativeFetch = window.fetch;
+  if (typeof nativeFetch === "function") {
+    window.fetch = function (input, init) {
+      var pending = nativeFetch.apply(this, arguments);
+      try {
+        var url = typeof input === "string" ? input : input && typeof input.url === "string" ? input.url : String(input);
+        var method = (init && init.method) || (input && input.method) || "GET";
+        if (String(method).toUpperCase() === "GET" && isPreviewFile(url)) {
+          pending.then(function (res) {
+            if (res.status >= 400 && !expectedMiss(url, res.status)) loadFailed(url, "HTTP " + res.status);
+          }, function (err) {
+            if (err && err.name === "AbortError") return;
+            loadFailed(url, unreachable(url));
+          });
+        }
+      } catch (e) {}
+      return pending;
+    };
+  }
+
+  var Xhr = window.XMLHttpRequest;
+  if (Xhr && Xhr.prototype && typeof Xhr.prototype.open === "function") {
+    var nativeOpen = Xhr.prototype.open;
+    Xhr.prototype.open = function (method, url) {
+      try {
+        var xhr = this;
+        var tracked = String(method).toUpperCase() === "GET" && isPreviewFile(url) ? url : null;
+        var load = xhr.__studioLoad;
+        if (!load && tracked) {
+          load = xhr.__studioLoad = { url: null, aborted: false };
+          xhr.addEventListener("abort", function () { load.aborted = true; });
+          xhr.addEventListener("loadend", function () {
+            try {
+              if (!load.url || load.aborted) return;
+              if (xhr.status === 0) return loadFailed(load.url, unreachable(load.url));
+              if (xhr.status >= 400 && !expectedMiss(load.url, xhr.status)) loadFailed(load.url, "HTTP " + xhr.status);
+            } catch (e) {}
+          });
+        }
+        if (load) {
+          load.url = tracked;
+          load.aborted = false;
+        }
+      } catch (e) {}
+      return nativeOpen.apply(this, arguments);
+    };
+  }
+})();
+</script><script>
+(function () {
+  var pending = null;
+  var rendererPromise = null;
+
+  // This must run before the game creates any WebGL contexts.
+  var nativeGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+    if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") {
+      attrs = Object.assign({}, attrs, { preserveDrawingBuffer: true });
+    }
+    return nativeGetContext.call(this, type, attrs);
+  };
+
+  function loadRenderer() {
+    if (rendererPromise) return rendererPromise;
+    rendererPromise = import(new URL("/preview-screenshot-renderer.js", location.href).href).then(function (module) {
+      return module.default;
+    }).catch(function () {
+      rendererPromise = null;
+      throw new Error("The screenshot renderer could not be loaded. Reload the preview and try again.");
+    });
+    return rendererPromise;
+  }
+
+  function finish(request, payload) {
+    if (pending !== request) return;
+    pending = null;
+    clearTimeout(request.timer);
+    clearTimeout(request.deadline);
+    try {
+      parent.postMessage(Object.assign({ __studioScreenshot: true, requestId: request.id }, payload), "*");
+    } catch (e) {}
+  }
+
+  function capture(request) {
+    if (pending !== request || request.capturing) return;
+    request.capturing = true;
+    request.armed = false;
+    clearTimeout(request.timer);
+    try {
+      Promise.resolve(request.render(document.documentElement, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+        fetchRequestInit: { credentials: "omit", signal: AbortSignal.timeout(3000) },
+        filter: function (node) {
+          return !(node instanceof Element) ||
+            (node.tagName !== "HEAD" && node.tagName !== "SCRIPT" &&
+              window.getComputedStyle(node).display !== "none");
+        }
+      })).then(function (canvas) {
+        try {
+          finish(request, { dataUrl: canvas.toDataURL("image/png") });
+        } catch (error) {
+          if (error && error.name === "SecurityError") {
+            finish(request, { error: "Could not capture the preview - an image from another site does not allow it to be read." });
+          } else fail(request, error);
+        }
+      }).catch(function (error) {
+        fail(request, error);
+      });
+    } catch (error) {
+      fail(request, error);
+    }
+  }
+
+  function fail(request, error) {
+    finish(request, { error: error && error.name === "SecurityError"
+      ? "Could not capture the preview - an image from another site does not allow it to be read."
+      : "Could not capture the preview: " + String(error && error.message ? error.message : error) });
+  }
+
+  window.addEventListener("message", function (event) {
+    if (event.source !== parent || !event.data) return;
+    if (event.data.__studioCaptureScreenshot !== true || pending) return;
+    var request = { id: event.data.requestId, armed: false, capturing: false, render: null, timer: null, deadline: null };
+    pending = request;
+    request.deadline = setTimeout(function () {
+      finish(request, { error: "The preview screenshot timed out. Please try again." });
+    }, 8000);
+    loadRenderer().then(function (render) {
+      if (pending !== request) return;
+      request.render = render;
+      request.armed = true;
+      request.timer = setTimeout(function () { capture(request); }, 200);
+    }).catch(function (error) { fail(request, error); });
+  });
+
+  var nativeRAF = window.requestAnimationFrame;
+  window.requestAnimationFrame = function (callback) {
+    return nativeRAF.call(window, function (time) {
+      if (typeof callback === "function") callback(time);
+      if (pending && pending.armed) capture(pending);
+    });
+  };
+})();
+</script><script>
+(function () {
+  var originalDpr = window.devicePixelRatio;
+  function clampDpr(val) {
+    if (val === "reset" || val === null || val === undefined) {
+      try {
+        Object.defineProperty(window, "devicePixelRatio", {
+          get: function () { return originalDpr; },
+          configurable: true,
+        });
+      } catch (e) {}
+      return;
+    }
+    var target = parseFloat(val);
+    if (!isNaN(target) && target > 0 && typeof window !== "undefined" && originalDpr > target) {
+      try {
+        Object.defineProperty(window, "devicePixelRatio", {
+          get: function () { return target; },
+          configurable: true,
+        });
+      } catch (e) {}
+    }
+  }
+  try {
+    var search = new URLSearchParams(location.search);
+    var hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+    var dpr = search.get("_maxDpr") || hash.get("_maxDpr");
+    if (dpr) clampDpr(dpr);
+  } catch (e) {}
+  window.addEventListener("message", function (ev) {
+    if (ev && ev.data && ev.data.__studioSetDpr) {
+      clampDpr(ev.data.maxDpr);
+    }
+  });
+})();
+</script><script>
+(function () {
+  var hidden = false;
+  var contexts = [];
+  var heldContexts = [];
+  var playing = new Set();
+  var listening = new WeakSet();
+  var mutedMedia = [];
+
+  function hold(ctx) {
+    if (ctx.state === "closed") return;
+    if (heldContexts.indexOf(ctx) < 0) heldContexts.push(ctx);
+    if (ctx.state === "running") ctx.suspend().catch(function () {});
+  }
+
+  function track(Native) {
+    if (typeof Native !== "function") return Native;
+    return class extends Native {
+      constructor(options) {
+        super(options);
+        var ctx = this;
+        contexts.push(ctx);
+        // Startup and a resume already in flight both reach "running" later.
+        ctx.addEventListener("statechange", function () {
+          if (hidden && ctx.state === "running") hold(ctx);
+        });
+        if (hidden && ctx.state === "running") hold(ctx);
+      }
+      resume() {
+        if (!hidden) return super.resume();
+        hold(this);
+        return Promise.resolve();
+      }
+    };
+  }
+
+  function notePlaying(el) {
+    playing.add(el);
+    if (!listening.has(el)) {
+      listening.add(el);
+      var stop = function () { playing.delete(el); };
+      el.addEventListener("pause", stop);
+      el.addEventListener("ended", stop);
+    }
+    if (hidden) mute(el);
+  }
+
+  function mute(el) {
+    if (el.muted || mutedMedia.indexOf(el) >= 0) return;
+    mutedMedia.push(el);
+    el.muted = true;
+  }
+
+  try {
+    var NativeAudioContext = window.AudioContext;
+    var NativeWebkitAudioContext = window.webkitAudioContext;
+    if (NativeAudioContext) window.AudioContext = track(NativeAudioContext);
+    if (NativeWebkitAudioContext) {
+      window.webkitAudioContext =
+        NativeWebkitAudioContext === NativeAudioContext ? window.AudioContext : track(NativeWebkitAudioContext);
+    }
+
+    var nativePlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      notePlaying(this);
+      return nativePlay.apply(this, arguments);
+    };
+    // A declarative autoplay starts without calling play().
+    document.addEventListener("play", function (ev) { notePlaying(ev.target); }, true);
+  } catch (e) {}
+
+  window.addEventListener("message", function (ev) {
+    if (ev.source !== parent || !ev.data || ev.data.__studioSetHidden !== true) return;
+    var next = ev.data.hidden === true;
+    if (next === hidden) return;
+    hidden = next;
+    if (hidden) {
+      contexts = contexts.filter(function (ctx) { return ctx.state !== "closed"; });
+      contexts.forEach(function (ctx) { if (ctx.state === "running") hold(ctx); });
+      playing.forEach(mute);
+      return;
+    }
+    heldContexts.splice(0).forEach(function (ctx) {
+      if (ctx.state !== "closed") ctx.resume().catch(function () {});
+    });
+    mutedMedia.splice(0).forEach(function (el) { el.muted = false; });
+  });
+
+  try {
+    if (parent !== window) parent.postMessage({ __studioPreviewBoot: true }, "*");
+  } catch (e) {}
+})();
+</script><script>window.__RUNDOT_GAME_PLAYGROUND__={"enabled":true,"target":"playground","firebaseConfig":{"apiKey":"AIzaSyAYSjaXmZKeWvAd7kBm0SbqmIbp9lMlVVc","projectId":"playground-venus-app","authDomain":"playground-venus-app.firebaseapp.com","storageBucket":"playground-venus-app.firebasestorage.app"},"gameId":"m6g0F7R72Pm33nCPIKF0","versionTag":"private","sandboxedOrigin":true,"previewTokenUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-playground-token","previewTicket":"eyJ1aWQiOiJsU2dsd0pKNUIzVVZYeFF3bFU1NkJuRzhLeFMyIiwicHJvamVjdElkIjoiRXR1TFJ4WW5BWXZZZEcxVnVpMlciLCJleHAiOjE3OTgwNjY2NzgsInBsYXllcklkIjoicGxheWVyMyIsInRvcExldmVsIjp0cnVlfQ.v6_YS-rLH7kg3YO7SOFlLrNSdB0qdNe-u08ttLU-UTY","cloudRunUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-api","backendUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-api","roomServerUrl":"https://mp-room-server-playground-623315892370.us-central1.run.app","hasServerConfig":true,"gameManagerUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-api","serverConfigUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-server-config?st=eyJ1aWQiOiJsU2dsd0pKNUIzVVZYeFF3bFU1NkJuRzhLeFMyIiwicHJvamVjdElkIjoiRXR1TFJ4WW5BWXZZZEcxVnVpMlciLCJleHAiOjE3OTgwNjY2NzgsInBsYXllcklkIjoicGxheWVyMyIsInRvcExldmVsIjp0cnVlfQ.v6_YS-rLH7kg3YO7SOFlLrNSdB0qdNe-u08ttLU-UTY","serverConfigHashUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-server-config-hash?st=eyJ1aWQiOiJsU2dsd0pKNUIzVVZYeFF3bFU1NkJuRzhLeFMyIiwicHJvamVjdElkIjoiRXR1TFJ4WW5BWXZZZEcxVnVpMlciLCJleHAiOjE3OTgwNjY2NzgsInBsYXllcklkIjoicGxheWVyMyIsInRvcExldmVsIjp0cnVlfQ.v6_YS-rLH7kg3YO7SOFlLrNSdB0qdNe-u08ttLU-UTY","roomsBundleUrl":"https://venus-studio-prod.series-ai.workers.dev/preview-rooms-bundle?st=eyJ1aWQiOiJsU2dsd0pKNUIzVVZYeFF3bFU1NkJuRzhLeFMyIiwicHJvamVjdElkIjoiRXR1TFJ4WW5BWXZZZEcxVnVpMlciLCJleHAiOjE3OTgwNjY2NzgsInBsYXllcklkIjoicGxheWVyMyIsInRvcExldmVsIjp0cnVlfQ.v6_YS-rLH7kg3YO7SOFlLrNSdB0qdNe-u08ttLU-UTY&build=ff519ee1-6b3f-4553-886a-6847065f6fc1"};</script><script src="https://venus-studio-prod.series-ai.workers.dev/preview-playground-runtime.js?v=b1d694c92cc9"></script><script src="./assets/_rundot_bootstrap.2503b773.js" defer></script>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>THE UNTRANSLATED</title>
+    <script type="module" crossorigin src="./assets/index-DK71RdWB.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/core-CUZ70pdB-BA1gbrF-.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-cxufulC4.css">
+  </head>
+  <body>
+    <div id="root"></div>
+</body>
+</html>
